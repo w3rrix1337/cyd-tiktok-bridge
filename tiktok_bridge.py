@@ -1,5 +1,6 @@
 import os
 import re
+import html
 import json
 import time
 import socket
@@ -21,14 +22,15 @@ os.makedirs(VIDEOS_DIR, exist_ok=True)
 
 WIDTH, HEIGHT = 240, 236
 FPS = 10
-MAX_SECONDS = 15       # длина ролика (оптимально для облака и ESP32)
-JPEG_Q = 10            # качество (2..31; 9-11 оптимально для RAM ESP32)
+MAX_SECONDS = 15       # длина ролика (оптимально для Render и ESP32)
+JPEG_Q = 10            # качество JPEG (2..31; меньше = лучше)
 MAX_FRAME_BYTES = 24000
-MAX_FEED_ITEMS = 20    # автоочистка старых роликов (экономит RAM/диск Render)
+MAX_FEED_ITEMS = 20    # автоочистка старых роликов
 
 feed_lock = threading.Lock()
-conv_lock = threading.Lock()  # не запускаем 2 ffmpeg одновременно (512 MB RAM!)
+conv_lock = threading.Lock()  # один ffmpeg за раз (бережет 512 MB RAM)
 busy_status = "Готов"
+ru_only_mode = False          # False = весь мир (по умолчанию), True = сначала RU/кириллица
 
 TRANSLIT = {
     'а':'a','б':'b','в':'v','г':'g','д':'d','е':'e','ё':'yo','ж':'zh','з':'z',
@@ -41,29 +43,29 @@ TRANSLIT = {
     'Ъ':'','Ы':'Y','Ь':'','Э':'E','Ю':'Yu','Я':'Ya'
 }
 
-# Подсказки, чтобы поиск транслитом с клавиатуры CYD искал именно русские видео
 LATIN_TO_RU = {
     "prikol": "приколы", "prikoly": "приколы", "smeshno": "смешное",
     "mem": "мемы", "memy": "мемы", "memes": "мемы россия",
-    "kot": "котики", "koty": "котики", "kotik": "котики", "kotiki": "котики", "cat": "котики", "cats": "котики",
-    "sobaka": "собаки", "dog": "собаки",
+    "kot": "котики", "koty": "котики", "kotik": "котики", "kotiki": "котики",
+    "cat": "котики", "cats": "котики", "sobaka": "собаки", "dog": "собаки",
     "moskva": "москва", "moscow": "москва", "piter": "питер", "spb": "питер",
     "rossiya": "россия", "russia": "россия", "ru": "россия рекомендации",
-    "avto": "авто", "mashiny": "машины", "car": "авто", "cars": "машины", "drift": "дрифт россия",
-    "igry": "игры", "game": "игры", "games": "игры", "minecraft": "майнкрафт",
+    "avto": "авто", "mashiny": "машины", "car": "авто", "cars": "машины",
+    "drift": "дрифт", "igry": "игры", "game": "игры", "games": "игры",
     "eda": "еда рецепты", "food": "еда", "sport": "спорт", "music": "музыка",
     "muzyka": "музыка", "dance": "танцы", "tancy": "танцы", "news": "новости"
 }
 
-def normalize_query(q: str) -> str:
+def normalize_query(q: str, use_ru: bool) -> str:
     q = (q or "").strip()
     if not q:
-        return "россия приколы"
+        return "россия приколы" if use_ru else "trending"
+    if not use_ru:
+        return q
     low = q.lower()
     if low in LATIN_TO_RU:
         return LATIN_TO_RU[low]
-    words = [LATIN_TO_RU.get(w, w) for w in low.split()]
-    return " ".join(words)
+    return " ".join(LATIN_TO_RU.get(w, w) for w in low.split())
 
 def to_ascii(text: str) -> str:
     out = "".join(TRANSLIT.get(ch, ch) for ch in (text or ""))
@@ -93,7 +95,6 @@ def load_feed():
     return []
 
 def save_feed(items):
-    # Автоочистка лишних старых клипов
     while len(items) > MAX_FEED_ITEMS:
         old = items.pop()
         fp = os.path.join(CACHE_DIR, old.get("file", ""))
@@ -164,46 +165,41 @@ def download_file(url: str, dest: str):
                 break
             f.write(chunk)
 
-def fetch_russian_tiktoks(keyword: str = "россия приколы", max_add: int = 3, strict_ru: bool = True) -> dict:
-    """Ищет свежие RU-видео через TikWM, конвертирует и ставит в начало ленты."""
+def fetch_tiktoks(keyword: str = "trending", max_add: int = 3, use_ru: bool = False) -> dict:
+    """Поиск видео: use_ru=False (весь мир) или use_ru=True (сначала RU/кириллица, затем добор)."""
     global busy_status
-    real_kw = normalize_query(keyword)
+    real_kw = normalize_query(keyword, use_ru)
     if not conv_lock.acquire(timeout=25):
-        return {"ok": False, "error": "busy", "added": 0, "query": real_kw}
+        return {"ok": False, "error": "busy", "added": 0, "query": to_ascii(real_kw)}
 
     added = 0
-    matched_titles = []
     try:
-        busy_status = f"Поиск RU: {real_kw}..."
+        tag = "RU" if use_ru else "ALL"
+        busy_status = f"Поиск [{tag}]: {real_kw}..."
         q = urllib.parse.urlencode({"keywords": real_kw, "count": 20, "cursor": 0})
         data = http_get_json(f"https://www.tikwm.com/api/feed/search?{q}")
         videos = (data.get("data") or {}).get("videos") or []
 
-        # 1-й проход: строго RU/BY/KZ или кириллица; 2-й проход (если мало): всё, что нашлось
-        candidates = []
-        for v in videos:
-            title = v.get("title") or ""
-            region = (v.get("region") or "").upper()
-            author_obj = v.get("author") or {}
-            author = author_obj.get("unique_id") or author_obj.get("nickname") or "ru_tiktok"
-            if region in ("RU", "BY", "KZ") or has_cyrillic(title) or has_cyrillic(author):
-                candidates.append(v)
-
-        if not candidates and not strict_ru:
+        if use_ru:
+            ru_c = []
+            other_c = []
+            for v in videos:
+                title = v.get("title") or ""
+                region = (v.get("region") or "").upper()
+                author = (v.get("author") or {}).get("unique_id") or ""
+                if region in ("RU", "BY", "KZ") or has_cyrillic(title) or has_cyrillic(author):
+                    ru_c.append(v)
+                else:
+                    other_c.append(v)
+            candidates = ru_c + other_c
+        else:
             candidates = videos
-        elif not candidates and strict_ru:
-            # Резервный поиск с добавлением слова "россия"
-            q2 = urllib.parse.urlencode({"keywords": real_kw + " россия", "count": 15, "cursor": 0})
-            data2 = http_get_json(f"https://www.tikwm.com/api/feed/search?{q2}")
-            v2 = (data2.get("data") or {}).get("videos") or []
-            candidates = [x for x in v2 if (x.get("region") or "").upper() in ("RU", "BY", "KZ") or has_cyrillic(x.get("title") or "")] or v2
 
         with feed_lock:
             feed = load_feed()
             existing_ids = {item["id"] for item in feed}
 
         new_items = []
-        # Если видео уже было в кэше — поднимаем его в начало ленты при повторном поиске
         reused = []
         for v in candidates:
             if added + len(reused) >= max_add:
@@ -220,9 +216,9 @@ def fetch_russian_tiktoks(keyword: str = "россия приколы", max_add:
                 continue
 
             title = v.get("title") or ""
-            region = (v.get("region") or "").upper() or "RU"
+            region = (v.get("region") or "").upper() or "GL"
             author_obj = v.get("author") or {}
-            author = author_obj.get("unique_id") or author_obj.get("nickname") or "ru_tiktok"
+            author = author_obj.get("unique_id") or author_obj.get("nickname") or "tiktok"
             play_url = v.get("play") or v.get("wmplay")
             if not play_url:
                 continue
@@ -236,16 +232,15 @@ def fetch_russian_tiktoks(keyword: str = "россия приколы", max_add:
                 item = {
                     "id": vid,
                     "file": f"{vid}.cydv",
-                    "user": "@" + (to_ascii(author) or "ru_user")[:18],
-                    "raw_title": title[:80],
-                    "title": (to_ascii(title) or "Russian TikTok")[:52],
+                    "user": "@" + (to_ascii(author) or "user")[:18],
+                    "raw_title": title[:90],
+                    "title": (to_ascii(title) or "TikTok Clip")[:52],
                     "region": region,
                     "likes": int(v.get("digg_count") or 0),
                     "frames": frames,
                 }
                 new_items.append(item)
                 existing_ids.add(vid)
-                matched_titles.append(item["user"])
                 added += 1
             except Exception as e:
                 print(f"[SKIP {vid}] {e}")
@@ -266,7 +261,7 @@ def fetch_russian_tiktoks(keyword: str = "россия приколы", max_add:
             with feed_lock:
                 total = len(load_feed())
 
-        busy_status = f"Готово ({real_kw}): +{added} нов., {len(reused)} из кэша"
+        busy_status = f"Готово [{tag}] ({real_kw}): +{added} нов., {len(reused)} из кэша"
         return {"ok": True, "query": to_ascii(real_kw), "added": added + len(reused), "total": total}
     except Exception as e:
         busy_status = f"Ошибка: {e}"
@@ -278,6 +273,7 @@ def fetch_russian_tiktoks(keyword: str = "россия приколы", max_add:
         conv_lock.release()
 
 def add_from_url(url: str):
+    """Скачивает любое видео (TikTok / YouTube Shorts и т.п.) через yt-dlp."""
     global busy_status
     if not conv_lock.acquire(timeout=20):
         busy_status = "Сервер занят конвертацией"
@@ -306,9 +302,9 @@ def add_from_url(url: str):
             "id": vid,
             "file": f"{vid}.cydv",
             "user": "@" + (to_ascii(author) or "user")[:18],
-            "raw_title": title[:80],
-            "title": (to_ascii(title) or "Russian Clip")[:52],
-            "region": "RU",
+            "raw_title": title[:90],
+            "title": (to_ascii(title) or "TikTok Clip")[:52],
+            "region": "URL",
             "likes": int(meta.get("like_count") or 0),
             "frames": frames,
         }
@@ -325,6 +321,7 @@ def add_from_url(url: str):
         conv_lock.release()
 
 def scan_local_videos():
+    """Конвертирует локальные .mp4/.mov из папки videos/."""
     global busy_status
     added = 0
     for fn in os.listdir(VIDEOS_DIR):
@@ -341,10 +338,10 @@ def scan_local_videos():
             item = {
                 "id": vid,
                 "file": f"{vid}.cydv",
-                "user": "@local_ru",
-                "raw_title": title[:80],
+                "user": "@local",
+                "raw_title": title[:90],
                 "title": (to_ascii(title) or "Local Clip")[:52],
-                "region": "RU",
+                "region": "LOC",
                 "likes": 100,
                 "frames": frames,
             }
@@ -359,7 +356,7 @@ def scan_local_videos():
         busy_status = f"Локальные MP4 добавлены: {added}"
 
 class BridgeHandler(BaseHTTPRequestHandler):
-    protocol_version = "HTTP/1.0"  # Без chunked-encoding — критично для ESP32!
+    protocol_version = "HTTP/1.0"  # Без chunked encoding для ESP32!
 
     def log_message(self, fmt, *args):
         pass
@@ -373,6 +370,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
     def do_GET(self):
+        global ru_only_mode
         parsed = urllib.parse.urlparse(self.path)
         qs = urllib.parse.parse_qs(parsed.query)
 
@@ -384,13 +382,22 @@ class BridgeHandler(BaseHTTPRequestHandler):
             self.wfile.write(b"OK")
             return
 
+        if parsed.path == "/mode":
+            ru_only_mode = (qs.get("ru", ["0"])[0] == "1")
+            self.send_response(302)
+            self.send_header("Location", "/")
+            self.end_headers()
+            return
+
         if parsed.path == "/api/search":
-            q = (qs.get("q", ["россия приколы"])[0]).strip()
+            q = (qs.get("q", [""])[0]).strip()
+            ru_param = qs.get("ru", [None])[0]
+            use_ru = (ru_param == "1") if ru_param is not None else ru_only_mode
             try:
                 cnt = max(1, min(5, int(qs.get("count", ["3"])[0])))
             except ValueError:
                 cnt = 3
-            res = fetch_russian_tiktoks(q, cnt, strict_ru=True)
+            res = fetch_tiktoks(q, cnt, use_ru=use_ru)
             return self.send_json(res, 200 if res.get("ok") else 500)
 
         if parsed.path == "/api/meta":
@@ -399,16 +406,19 @@ class BridgeHandler(BaseHTTPRequestHandler):
             if not feed:
                 return self.send_json({
                     "total": 0, "index": 0, "user": "@loading",
-                    "title": "Tap Find to search RU TikTok!", "region": "RU", "likes": 0, "frames": 0
+                    "title": "Tap Find to search TikTok!", "region": "GL", "likes": 0, "frames": 0
                 })
-            idx = int(qs.get("idx", ["0"])[0]) % len(feed)
+            try:
+                idx = int(qs.get("idx", ["0"])[0]) % len(feed)
+            except ValueError:
+                idx = 0
             it = feed[idx]
             return self.send_json({
                 "total": len(feed),
                 "index": idx,
                 "user": it["user"],
                 "title": it["title"],
-                "region": it.get("region", "RU"),
+                "region": it.get("region", "GL"),
                 "likes": it.get("likes", 0),
                 "frames": it.get("frames", 0),
             })
@@ -418,7 +428,10 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 feed = load_feed()
             if not feed:
                 self.send_response(404); self.end_headers(); return
-            idx = int(qs.get("idx", ["0"])[0]) % len(feed)
+            try:
+                idx = int(qs.get("idx", ["0"])[0]) % len(feed)
+            except ValueError:
+                idx = 0
             path = os.path.join(CACHE_DIR, feed[idx]["file"])
             if not os.path.exists(path):
                 self.send_response(404); self.end_headers(); return
@@ -491,43 +504,54 @@ class BridgeHandler(BaseHTTPRequestHandler):
 
         rows = ""
         for i, it in enumerate(feed):
+            u = html.escape(str(it.get("user", "@user")))
+            rg = html.escape(str(it.get("region", "GL")))
+            tt = html.escape(str(it.get("raw_title") or it.get("title") or ""))
+            fn = urllib.parse.quote(str(it.get("file", "")))
+            vid = urllib.parse.quote(str(it.get("id", "")))
             rows += (
-                f"<div class='row'><div><b>#{i+1} {it['user']}</b> [{it.get('region','RU')}]<br>"
-                f"<small>{it.get('raw_title') or it['title']} ({it.get('frames',0)} кадров)</small></div>"
-                f"<div><a class='btn' href='/dl?f={it['file']}'>.cydv</a> "
-                f"<a class='del' href='/del?id={it['id']}'>X</a></div></div>"
+                f"<div class='row'><div><b>#{i+1} {u}</b> [{rg}]<br>"
+                f"<small>{tt} ({it.get('frames',0)} кадров)</small></div>"
+                f"<div><a class='btn' href='/dl?f={fn}'>.cydv</a> "
+                f"<a class='del' href='/del?id={vid}'>X</a></div></div>"
             )
         if not rows:
-            rows = "<p style='color:#94a3b8'>Лента пуста — введите запрос ниже или подождите автозагрузку.</p>"
+            rows = "<p style='color:#94a3b8'>Лента пуста — введите любой запрос ниже.</p>"
 
-        html = f"""<!DOCTYPE html><html><head><meta charset='utf-8'>
+        mode_lbl = "Сначала RU (Россия/кириллица)" if ru_only_mode else "Весь мир (ALL)"
+        ph = "Например: приколы, котики, москва" if ru_only_mode else "Например: esp32, cyd, cats, memes, drift"
+        st_html = html.escape(busy_status)
+
+        page = f"""<!DOCTYPE html><html><head><meta charset='utf-8'>
 <meta name='viewport' content='width=device-width,initial-scale=1'>
-<title>CYD TikTok RU Bridge</title><style>
+<title>CYD TikTok Bridge</title><style>
 body{{background:#0f172a;color:#f1f5f9;font-family:sans-serif;max-width:680px;margin:0 auto;padding:16px}}
 .card{{background:#1e293b;border-radius:12px;padding:14px;margin-bottom:12px}}
 input[type=text]{{width:100%;box-sizing:border-box;padding:9px;border-radius:6px;border:0;margin:6px 0}}
-button,.btn{{background:#ec4899;color:#fff;border:0;border-radius:6px;padding:8px 14px;cursor:pointer;text-decoration:none;font-size:13px}}
-.del{{background:#ef4444;color:#fff;padding:6px 10px;border-radius:6px;text-decoration:none;font-size:12px}}
+button,.btn{{background:#ec4899;color:#fff;border:0;border-radius:6px;padding:8px 13px;cursor:pointer;text-decoration:none;font-size:13px}}
+.blue{{background:#3b82f6}}.del{{background:#ef4444;color:#fff;padding:6px 10px;border-radius:6px;text-decoration:none;font-size:12px}}
 .row{{display:flex;justify-content:space-between;align-items:center;padding:8px 0;border-bottom:1px solid #334155}}
 .ok{{color:#4ade80;font-weight:bold}}</style></head><body>
-<div class='card'><h2>CYD Real TikTok RU Bridge</h2>
-<p>Локальный адрес (если на ПК): <span class='ok'>http://{ip}:{PORT}</span></p>
-<p>На Render впишите в CYD ваш <b>https://ИМЯ.onrender.com</b></p>
-<p>Статус: <b>{busy_status}</b> | Видео в ленте: <b>{len(feed)}/{MAX_FEED_ITEMS}</b></p></div>
+<div class='card'><h2>CYD Real TikTok Bridge</h2>
+<p>Локальный адрес (ПК): <span class='ok'>http://{ip}:{PORT}</span> | На Render: <b>https://ИМЯ.onrender.com</b></p>
+<p>Режим: <b>{mode_lbl}</b> &nbsp;
+<a class='btn blue' href='/mode?ru=0'>Весь мир</a>
+<a class='btn' href='/mode?ru=1'>Сначала RU</a></p>
+<p>Статус: <b>{st_html}</b> | Клипов: <b>{len(feed)}/{MAX_FEED_ITEMS}</b></p></div>
 
-<div class='card'><h3>Поиск RU-видео в TikTok</h3>
+<div class='card'><h3>Поиск видео в TikTok</h3>
 <form method='POST' action='/fetch'>
-<input type='text' name='kw' value='россия приколы' placeholder='Например: котики, мемы, москва, дрифт, игры'>
-<button type='submit'>Найти и загрузить 4 RU-видео</button></form></div>
+<input type='text' name='kw' placeholder='{ph}'>
+<button type='submit'>Найти и загрузить 4 видео</button></form></div>
 
 <div class='card'><h3>Добавить по ссылке (yt-dlp)</h3>
 <form method='POST' action='/add_url'>
 <input type='text' name='url' placeholder='https://www.tiktok.com/@.../video/...'>
-<button type='submit' style='background:#3b82f6'>Скачать и добавить</button></form></div>
+<button type='submit' class='blue'>Скачать и добавить</button></form></div>
 
 <div class='card'><h3>Лента ({len(feed)} клипов)</h3>{rows}</div>
 </body></html>"""
-        raw = html.encode("utf-8")
+        raw = page.encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(raw)))
@@ -540,8 +564,8 @@ button,.btn{{background:#ec4899;color:#fff;border:0;border-radius:6px;padding:8p
         form = urllib.parse.parse_qs(body)
 
         if self.path == "/fetch":
-            kw = (form.get("kw", ["россия приколы"])[0]).strip() or "россия приколы"
-            threading.Thread(target=fetch_russian_tiktoks, args=(kw, 4, True), daemon=True).start()
+            kw = (form.get("kw", [""])[0]).strip()
+            threading.Thread(target=fetch_tiktoks, args=(kw, 4, ru_only_mode), daemon=True).start()
         elif self.path == "/add_url":
             u = (form.get("url", [""])[0]).strip()
             if u:
@@ -554,6 +578,7 @@ button,.btn{{background:#ec4899;color:#fff;border:0;border-radius:6px;padding:8p
 if __name__ == "__main__":
     scan_local_videos()
     if not load_feed():
-        threading.Thread(target=fetch_russian_tiktoks, args=("россия приколы", 4, True), daemon=True).start()
-    print(f"CYD TikTok RU Bridge listening on 0.0.0.0:{PORT}")
+        start_kw = "россия приколы" if ru_only_mode else "trending"
+        threading.Thread(target=fetch_tiktoks, args=(start_kw, 4, ru_only_mode), daemon=True).start()
+    print(f"CYD TikTok Bridge listening on 0.0.0.0:{PORT}")
     ThreadingHTTPServer(("0.0.0.0", PORT), BridgeHandler).serve_forever()
