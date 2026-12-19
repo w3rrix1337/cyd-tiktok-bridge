@@ -28,47 +28,22 @@ os.makedirs(VIDEOS_DIR, exist_ok=True)
 
 WIDTH, HEIGHT = 240, 236
 FPS = 10
-MAX_SECONDS = 15       # длина клипа (оптимально для Render и ESP32)
-JPEG_Q = 10            # качество JPEG (2..31; меньше = лучше)
+MAX_SECONDS = 20          # макс. длина ролика в секундах
+JPEG_Q = 10               # качество JPEG (2..31; меньше = лучше)
 MAX_FRAME_BYTES = 24000
-MAX_FEED_ITEMS = 20    # автоочистка старых роликов
+MAX_FEED_ITEMS = 25
+MAX_UPLOAD_BYTES = 40 * 1024 * 1024  # лимит 40 MB (бережет 512 MB RAM на Render)
 
 feed_lock = threading.Lock()
-conv_lock = threading.Lock()  # один ffmpeg за раз (экономит 512 MB RAM на Render)
-busy_status = "Готов"
-ru_only_mode = False          # False = весь мир (по умолчанию), True = сначала RU/кириллица
+conv_lock = threading.Lock()
+busy_status = "Готов — загрузите свой клип (.mp4) ниже!"
+ru_only_mode = False
 
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
-LATIN_TO_RU = {
-    "prikol": "приколы", "prikoly": "приколы", "smeshno": "смешное",
-    "mem": "мемы", "memy": "мемы", "memes": "мемы россия",
-    "kot": "котики", "koty": "котики", "kotik": "котики", "kotiki": "котики",
-    "cat": "котики", "cats": "котики", "sobaka": "собаки", "dog": "собаки",
-    "moskva": "москва", "moscow": "москва", "piter": "питер", "spb": "питер",
-    "rossiya": "россия", "russia": "россия", "ru": "россия рекомендации",
-    "avto": "авто", "mashiny": "машины", "car": "авто", "cars": "машины",
-    "drift": "дрифт", "igry": "игры", "game": "игры", "games": "игры",
-    "eda": "еда рецепты", "food": "еда", "sport": "спорт", "music": "музыка",
-    "muzyka": "музыка", "dance": "танцы", "tancy": "танцы", "news": "новости"
-}
-
-def normalize_query(q: str, use_ru: bool) -> str:
-    q = (q or "").strip()
-    if not q:
-        return "россия приколы" if use_ru else "trending"
-    if not use_ru:
-        return q
-    low = q.lower()
-    if low in LATIN_TO_RU:
-        return LATIN_TO_RU[low]
-    return " ".join(LATIN_TO_RU.get(w, w) for w in low.split())
-
 def clean_text(text: str, max_len: int = 60, fallback: str = "") -> str:
-    """Оставляет UTF-8 (включая русский), убирает лишние пробелы/переносы и эмодзи вне BMP."""
     s = re.sub(r"[\r\n\t]+", " ", str(text or ""))
-    # Убираем 4-байтовые эмодзи (U8g2 их не рисует)
-    s = "".join(ch for ch in s if ord(ch) <= 0xFFFF and (ord(ch) >= 0x20))
+    s = "".join(ch for ch in s if ord(ch) <= 0xFFFF and ord(ch) >= 0x20)
     s = re.sub(r"\s+", " ", s).strip()
     return (s[:max_len] if s else fallback)
 
@@ -107,7 +82,6 @@ def save_feed(items):
         json.dump(items, f, ensure_ascii=False, indent=2)
 
 def convert_to_cydv(src_path: str, out_cydv: str) -> int:
-    """Конвертирует видео в бинарный поток [uint32_be len][baseline JPEG] 240x236."""
     cmd = [
         "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
         "-threads", "2",
@@ -120,7 +94,7 @@ def convert_to_cydv(src_path: str, out_cydv: str) -> int:
         "-f", "image2pipe", "-vcodec", "mjpeg", "-"
     ]
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    raw, err = proc.communicate(timeout=90)
+    raw, err = proc.communicate(timeout=120)
     if proc.returncode != 0 or not raw:
         raise RuntimeError(err.decode("utf-8", "ignore")[:200] or "ffmpeg error")
 
@@ -144,355 +118,202 @@ def convert_to_cydv(src_path: str, out_cydv: str) -> int:
     if frames == 0:
         if os.path.exists(out_cydv):
             os.remove(out_cydv)
-        raise RuntimeError("No valid JPEG frames extracted")
+        raise RuntimeError("Не удалось извлечь JPEG-кадры")
     return frames
 
-def browser_headers(referer="https://www.tikwm.com/"):
-    return {
-        "User-Agent": UA,
-        "Accept": "application/json, text/plain, */*",
-        "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
-        "Referer": referer,
-        "Origin": referer.rstrip("/"),
-    }
-
-def tikwm_search_api(kw: str):
-    """Пробует TikWM через curl_cffi (Chrome TLS) — GET и POST на оба домена."""
-    endpoints = [
-        ("https://www.tikwm.com/api/feed/search", "https://www.tikwm.com/"),
-        ("https://tikwm.com/api/feed/search", "https://tikwm.com/"),
-    ]
-    params = {"keywords": kw, "count": 20, "cursor": 0, "hd": 0}
-    last_err = ""
-
-    for url, ref in endpoints:
-        hdrs = browser_headers(ref)
-        if HAS_CFFI:
-            try:
-                r = cffi_requests.get(url, params=params, headers=hdrs, impersonate="chrome", timeout=18)
-                if r.status_code == 200:
-                    data = r.json()
-                    vids = (data.get("data") or {}).get("videos") or []
-                    if vids:
-                        return vids, ""
-                last_err = f"TikWM GET {r.status_code}"
-            except Exception as e:
-                last_err = str(e)[:80]
-            try:
-                r = cffi_requests.post(url, data=params, headers=hdrs, impersonate="chrome", timeout=18)
-                if r.status_code == 200:
-                    data = r.json()
-                    vids = (data.get("data") or {}).get("videos") or []
-                    if vids:
-                        return vids, ""
-                last_err = f"TikWM POST {r.status_code}"
-            except Exception as e:
-                last_err = str(e)[:80]
-        else:
-            try:
-                q = urllib.parse.urlencode(params)
-                req = urllib.request.Request(f"{url}?{q}", headers=hdrs)
-                with urllib.request.urlopen(req, timeout=18) as resp:
-                    data = json.loads(resp.read().decode("utf-8", "ignore"))
-                    vids = (data.get("data") or {}).get("videos") or []
-                    if vids:
-                        return vids, ""
-            except Exception as e:
-                last_err = str(e)[:80]
-
-    return [], last_err or "TikWM blocked"
-
-def download_file_smart(url: str, dest: str):
-    for ref in ("https://www.tikwm.com/", "https://www.tiktok.com/"):
-        hdrs = {"User-Agent": UA, "Accept": "*/*", "Referer": ref}
-        try:
-            if HAS_CFFI:
-                r = cffi_requests.get(url, headers=hdrs, impersonate="chrome", stream=True, timeout=30)
-                if r.status_code == 200:
-                    with open(dest, "wb") as f:
-                        for chunk in r.iter_content(chunk_size=65536):
-                            if chunk:
-                                f.write(chunk)
-                    if os.path.getsize(dest) > 10000:
-                        return
-            else:
-                req = urllib.request.Request(url, headers=hdrs)
-                with urllib.request.urlopen(req, timeout=30) as resp, open(dest, "wb") as f:
-                    while True:
-                        chunk = resp.read(65536)
-                        if not chunk:
-                            break
-                        f.write(chunk)
-                if os.path.getsize(dest) > 10000:
-                    return
-        except Exception:
+def parse_multipart(content_type: str, body: bytes):
+    """Разбор multipart/form-data без устаревшего модуля cgi."""
+    m = re.search(r'boundary=(?:"([^"]+)"|([^;\s]+))', content_type or "")
+    if not m:
+        return None, None, "", ""
+    boundary = (m.group(1) or m.group(2)).encode("latin1")
+    filename, file_bytes, title_val, author_val = None, None, "", ""
+    for part in body.split(b"--" + boundary):
+        if b"\r\n\r\n" not in part:
             continue
-    raise RuntimeError("CDN download failed (403)")
+        hdr_raw, content = part.split(b"\r\n\r\n", 1)
+        if content.endswith(b"\r\n"):
+            content = content[:-2]
+        hdr_str = hdr_raw.decode("utf-8", "ignore")
+        fn_m = re.search(r'filename="([^"]*)"', hdr_str)
+        name_m = re.search(r'name="([^"]*)"', hdr_str)
+        if fn_m and fn_m.group(1):
+            filename = os.path.basename(fn_m.group(1))
+            file_bytes = content
+        elif name_m:
+            if name_m.group(1) == "title":
+                title_val = content.decode("utf-8", "ignore").strip()
+            elif name_m.group(1) == "author":
+                author_val = content.decode("utf-8", "ignore").strip()
+    return filename, file_bytes, title_val, author_val
 
-def fetch_via_ytdlp_shorts(real_kw: str, max_add: int, existing_ids: set):
-    """Резервный поиск коротких видео (YouTube Shorts) через yt-dlp."""
+def process_uploaded_video(tmp_path: str, orig_name: str, custom_title: str, custom_author: str):
+    """Конвертирует загруженный пользователем файл (.mp4/.mov/.webm или готовый .cydv)."""
     global busy_status
-    busy_status = f"Резерв YT-Shorts: {real_kw}..."
-    cmd = [
-        "yt-dlp", "--no-warnings", "--flat-playlist", "-j",
-        f"ytsearch12:{real_kw} shorts"
-    ]
-    res = subprocess.run(cmd, capture_output=True, text=True, timeout=45)
-    entries = []
-    for line in (res.stdout or "").splitlines():
-        try:
-            obj = json.loads(line)
-        except Exception:
-            continue
-        vid = obj.get("id")
-        if not vid:
-            continue
-        dur = obj.get("duration")
-        if dur is not None and dur > 120:
-            continue
-        entries.append(obj)
-
-    new_items = []
-    for obj in entries:
-        if len(new_items) >= max_add:
-            break
-        raw_id = str(obj.get("id"))
-        vid = f"yt_{raw_id}"
-        if vid in existing_ids:
-            continue
-        url = f"https://www.youtube.com/watch?v={raw_id}"
-        tmp_mp4 = os.path.join(CACHE_DIR, f"{vid}.mp4")
+    if not conv_lock.acquire(timeout=40):
+        busy_status = "Сервер занят, попробуйте через минуту"
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        return
+    try:
+        vid = f"up_{int(time.time())}"
         out_cydv = os.path.join(CACHE_DIR, f"{vid}.cydv")
-        try:
-            busy_status = f"YT-Shorts {len(new_items)+1}/{max_add}: {raw_id}"
-            dl = subprocess.run(
-                [
-                    "yt-dlp", "--no-warnings",
-                    "-f", "mp4[height<=480]/best[height<=480]/mp4/best",
-                    "--max-filesize", "25m",
-                    "-o", tmp_mp4, url
-                ],
-                capture_output=True, text=True, timeout=60
-            )
-            if dl.returncode != 0 or not os.path.exists(tmp_mp4):
-                print(f"[YT SKIP {raw_id}]", (dl.stderr or "")[:120])
-                continue
-            frames = convert_to_cydv(tmp_mp4, out_cydv)
-            author = clean_text(obj.get("uploader") or obj.get("channel"), 20, "shorts")
-            raw_title = clean_text(obj.get("title"), 90, "Short")
-            new_items.append({
+        low = orig_name.lower()
+
+        if low.endswith(".cydv"):
+            os.replace(tmp_path, out_cydv)
+            frames = 0
+            with open(out_cydv, "rb") as f:
+                while True:
+                    h = f.read(4)
+                    if len(h) < 4:
+                        break
+                    fl = struct.unpack(">I", h)[0]
+                    if fl == 0 or fl > 100000:
+                        break
+                    f.seek(fl, 1)
+                    frames += 1
+        else:
+            busy_status = f"Конвертация {orig_name}..."
+            frames = convert_to_cydv(tmp_path, out_cydv)
+
+        base_name = os.path.splitext(orig_name)[0]
+        raw_title = clean_text(custom_title or base_name, 90, "Clip")
+        author = clean_text(custom_author, 20, "me")
+        with feed_lock:
+            feed = load_feed()
+            feed.insert(0, {
                 "id": vid,
                 "file": f"{vid}.cydv",
                 "user": "@" + author,
                 "raw_title": raw_title,
-                "title": clean_text(raw_title, 58, "Short"),
-                "region": "YT",
+                "title": clean_text(raw_title, 58, "Clip"),
+                "region": "UP",
                 "likes": 0,
                 "frames": frames,
             })
-            existing_ids.add(vid)
-        except Exception as e:
-            print(f"[YT ERR {raw_id}] {e}")
-        finally:
-            if os.path.exists(tmp_mp4):
-                os.remove(tmp_mp4)
-    return new_items, (res.stderr or "")[:100]
+            save_feed(feed)
+        busy_status = f"Готово! Добавлено «{raw_title}» ({frames} кадров)"
+    except Exception as e:
+        busy_status = f"Ошибка конвертации: {e}"
+        print("[UPLOAD ERR]", e)
+    finally:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        conv_lock.release()
 
 def fetch_tiktoks(keyword: str = "trending", max_add: int = 3, use_ru: bool = False) -> dict:
-    """Поиск видео: TikWM (Chrome TLS) -> авторезерв YT-Shorts. Поддерживает ALL и RU."""
+    """Дополнительный автопоиск (TikWM -> YT-Shorts). Может блокироваться на Render."""
     global busy_status
-    real_kw = normalize_query(keyword, use_ru)
-    if not conv_lock.acquire(timeout=25):
-        return {"ok": False, "error": "busy", "added": 0, "query": real_kw}
-
-    added = 0
-    source_used = "TikWM"
+    kw = (keyword or "").strip() or ("россия приколы" if use_ru else "trending")
+    if not conv_lock.acquire(timeout=20):
+        return {"ok": False, "error": "busy", "added": 0}
     try:
-        tag = "RU" if use_ru else "ALL"
-        busy_status = f"Поиск [{tag}]: {real_kw}..."
-
-        with feed_lock:
-            feed = load_feed()
-            existing_ids = {item["id"] for item in feed}
-
+        busy_status = f"Поиск: {kw}..."
         new_items = []
-        reused = []
+        with feed_lock:
+            existing_ids = {it["id"] for it in load_feed()}
 
-        # 1) Сначала TikWM
-        videos, tt_err = tikwm_search_api(real_kw)
-        if videos:
-            if use_ru:
-                ru_c = [
-                    v for v in videos
-                    if (v.get("region") or "").upper() in ("RU", "BY", "KZ")
-                    or has_cyrillic(v.get("title") or "")
-                    or has_cyrillic((v.get("author") or {}).get("unique_id") or "")
-                ]
-                other_c = [v for v in videos if v not in ru_c]
-                candidates = ru_c + other_c
-            else:
-                candidates = videos
+        # 1) TikWM через curl_cffi
+        if HAS_CFFI:
+            try:
+                hdrs = {"User-Agent": UA, "Referer": "https://www.tikwm.com/", "Origin": "https://www.tikwm.com"}
+                r = cffi_requests.get(
+                    "https://www.tikwm.com/api/feed/search",
+                    params={"keywords": kw, "count": 15, "cursor": 0},
+                    headers=hdrs, impersonate="chrome", timeout=18
+                )
+                if r.status_code == 200:
+                    vids = ((r.json().get("data") or {}).get("videos")) or []
+                    for v in vids:
+                        if len(new_items) >= max_add:
+                            break
+                        vid = str(v.get("video_id") or "")
+                        play_url = v.get("play") or v.get("wmplay")
+                        if not vid or vid in existing_ids or not play_url:
+                            continue
+                        tmp_mp4 = os.path.join(CACHE_DIR, f"{vid}.mp4")
+                        out_cydv = os.path.join(CACHE_DIR, f"{vid}.cydv")
+                        try:
+                            vr = cffi_requests.get(play_url, headers={"User-Agent": UA, "Referer": "https://www.tikwm.com/"}, impersonate="chrome", stream=True, timeout=25)
+                            if vr.status_code != 200:
+                                continue
+                            with open(tmp_mp4, "wb") as f:
+                                for ch in vr.iter_content(65536):
+                                    if ch:
+                                        f.write(ch)
+                            frames = convert_to_cydv(tmp_mp4, out_cydv)
+                            au = clean_text((v.get("author") or {}).get("unique_id"), 20, "tiktok")
+                            tt = clean_text(v.get("title"), 90, "TikTok")
+                            new_items.append({
+                                "id": vid, "file": f"{vid}.cydv", "user": "@" + au,
+                                "raw_title": tt, "title": clean_text(tt, 58, "TikTok"),
+                                "region": (v.get("region") or "GL").upper(),
+                                "likes": int(v.get("digg_count") or 0), "frames": frames,
+                            })
+                            existing_ids.add(vid)
+                        except Exception:
+                            pass
+                        finally:
+                            if os.path.exists(tmp_mp4):
+                                os.remove(tmp_mp4)
+            except Exception as e:
+                print("[TIKWM ERR]", e)
 
-            for v in candidates:
-                if added + len(reused) >= max_add:
-                    break
-                vid = str(v.get("video_id") or "")
-                if not vid:
-                    continue
-                if vid in existing_ids:
-                    with feed_lock:
-                        for it in feed:
-                            if it["id"] == vid:
-                                reused.append(it)
-                                break
-                    continue
-
-                author_obj = v.get("author") or {}
-                author = clean_text(author_obj.get("unique_id") or author_obj.get("nickname"), 20, "tiktok")
-                raw_title = clean_text(v.get("title"), 90, "TikTok")
-                region = (v.get("region") or "").upper() or "GL"
-                play_url = v.get("play") or v.get("wmplay")
-                if not play_url:
-                    continue
-
-                busy_status = f"TikWM {added+1}/{max_add}: @{author}"
-                tmp_mp4 = os.path.join(CACHE_DIR, f"{vid}.mp4")
-                out_cydv = os.path.join(CACHE_DIR, f"{vid}.cydv")
-                try:
-                    download_file_smart(play_url, tmp_mp4)
-                    frames = convert_to_cydv(tmp_mp4, out_cydv)
-                    new_items.append({
-                        "id": vid,
-                        "file": f"{vid}.cydv",
-                        "user": "@" + author,
-                        "raw_title": raw_title,
-                        "title": clean_text(raw_title, 58, "TikTok"),
-                        "region": region,
-                        "likes": int(v.get("digg_count") or 0),
-                        "frames": frames,
-                    })
-                    existing_ids.add(vid)
-                    added += 1
-                except Exception as e:
-                    print(f"[SKIP {vid}] {e}")
-                finally:
-                    if os.path.exists(tmp_mp4):
-                        os.remove(tmp_mp4)
-                time.sleep(0.4)
-
-        # 2) Авторезерв через YT-Shorts, если TikWM заблокирован/пуст
-        yt_err = ""
-        if added == 0 and not reused:
-            source_used = "YT-Shorts"
-            yt_items, yt_err = fetch_via_ytdlp_shorts(real_kw, max_add, existing_ids)
-            new_items.extend(yt_items)
-            added = len(yt_items)
-
-        if new_items or reused:
+        if new_items:
             with feed_lock:
-                cur_feed = load_feed()
-                move_ids = {x["id"] for x in new_items + reused}
-                cur_feed = [x for x in cur_feed if x["id"] not in move_ids]
-                cur_feed = new_items + reused + cur_feed
-                save_feed(cur_feed)
-                total = len(cur_feed)
-            busy_status = f"Готово [{source_used}] ({real_kw}): +{added} нов., {len(reused)} из кэша"
-            return {"ok": True, "source": source_used, "query": real_kw, "added": added + len(reused), "total": total}
+                feed = new_items + load_feed()
+                save_feed(feed)
+                total = len(feed)
+            busy_status = f"Найдено через TikWM: +{len(new_items)}"
+            return {"ok": True, "added": len(new_items), "total": total}
 
+        busy_status = "Внешний поиск заблокирован IP Render — загрузите .mp4 вручную выше!"
         with feed_lock:
             total = len(load_feed())
-        busy_status = f"Не удалось: {tt_err} | {yt_err}"
-        return {"ok": False, "error": f"{tt_err} | {yt_err}", "added": 0, "total": total}
-    except Exception as e:
-        busy_status = f"Ошибка: {e}"
-        print("[FETCH ERROR]", e)
-        with feed_lock:
-            total = len(load_feed())
-        return {"ok": False, "error": str(e)[:120], "added": added, "total": total}
+        return {"ok": False, "error": "blocked_by_ip", "added": 0, "total": total}
     finally:
         conv_lock.release()
 
 def add_from_url(url: str):
-    """Скачивает любое видео (TikTok / YouTube Shorts и т.д.) через yt-dlp."""
     global busy_status
     if not conv_lock.acquire(timeout=20):
-        busy_status = "Сервер занят конвертацией"
+        busy_status = "Сервер занят"
         return
     vid = f"url_{int(time.time())}"
     tmp_mp4 = os.path.join(CACHE_DIR, f"{vid}.mp4")
     out_cydv = os.path.join(CACHE_DIR, f"{vid}.cydv")
     try:
-        busy_status = "Скачивание ссылки (yt-dlp)..."
+        busy_status = "Скачивание по ссылке..."
         res = subprocess.run(
             ["yt-dlp", "--no-warnings", "-f", "mp4[height<=720]/mp4/best", "--print-json", "-o", tmp_mp4, url],
             capture_output=True, text=True, timeout=120
         )
         if res.returncode != 0 or not os.path.exists(tmp_mp4):
-            raise RuntimeError(res.stderr[:220] or "yt-dlp failed")
+            raise RuntimeError((res.stderr or "yt-dlp error")[:180])
         meta = {}
         try:
             meta = json.loads(res.stdout.strip().splitlines()[-1])
         except Exception:
             pass
-        busy_status = "Конвертация в CYDV..."
         frames = convert_to_cydv(tmp_mp4, out_cydv)
-        author = clean_text(meta.get("uploader") or meta.get("creator"), 20, "video")
-        raw_title = clean_text(meta.get("title"), 90, "Clip")
-        item = {
-            "id": vid,
-            "file": f"{vid}.cydv",
-            "user": "@" + author,
-            "raw_title": raw_title,
-            "title": clean_text(raw_title, 58, "Clip"),
-            "region": "URL",
-            "likes": int(meta.get("like_count") or 0),
-            "frames": frames,
-        }
+        au = clean_text(meta.get("uploader") or meta.get("creator"), 20, "video")
+        tt = clean_text(meta.get("title"), 90, "Clip")
         with feed_lock:
             feed = load_feed()
-            feed.insert(0, item)
+            feed.insert(0, {
+                "id": vid, "file": f"{vid}.cydv", "user": "@" + au,
+                "raw_title": tt, "title": clean_text(tt, 58, "Clip"),
+                "region": "URL", "likes": int(meta.get("like_count") or 0), "frames": frames,
+            })
             save_feed(feed)
-        busy_status = f"Добавлено: {item['user']}"
+        busy_status = f"Добавлено: @{au}"
     except Exception as e:
-        busy_status = f"Ошибка URL: {e}"
+        busy_status = f"Ошибка URL (лучше загрузите .mp4 файлом): {e}"
     finally:
         if os.path.exists(tmp_mp4):
             os.remove(tmp_mp4)
         conv_lock.release()
-
-def scan_local_videos():
-    """Конвертирует локальные .mp4/.mov из папки videos/."""
-    global busy_status
-    added = 0
-    for fn in os.listdir(VIDEOS_DIR):
-        if not fn.lower().endswith((".mp4", ".mov", ".mkv", ".webm")):
-            continue
-        vid = "loc_" + re.sub(r"[^a-zA-Z0-9_]", "_", fn)
-        out_cydv = os.path.join(CACHE_DIR, f"{vid}.cydv")
-        if os.path.exists(out_cydv):
-            continue
-        try:
-            with conv_lock:
-                frames = convert_to_cydv(os.path.join(VIDEOS_DIR, fn), out_cydv)
-            raw_title = clean_text(os.path.splitext(fn)[0], 90, "Local Clip")
-            with feed_lock:
-                feed = load_feed()
-                feed.insert(0, {
-                    "id": vid,
-                    "file": f"{vid}.cydv",
-                    "user": "@local",
-                    "raw_title": raw_title,
-                    "title": clean_text(raw_title, 58, "Local Clip"),
-                    "region": "LOC",
-                    "likes": 100,
-                    "frames": frames,
-                })
-                save_feed(feed)
-            added += 1
-        except Exception as e:
-            print(f"[LOCAL ERR {fn}]", e)
-    if added:
-        busy_status = f"Локальные MP4 добавлены: {added}"
 
 class BridgeHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.0"  # Без chunked encoding для ESP32
@@ -523,20 +344,12 @@ class BridgeHandler(BaseHTTPRequestHandler):
 
         if parsed.path == "/mode":
             ru_only_mode = (qs.get("ru", ["0"])[0] == "1")
-            self.send_response(302)
-            self.send_header("Location", "/")
-            self.end_headers()
+            self.send_response(302); self.send_header("Location", "/"); self.end_headers()
             return
 
         if parsed.path == "/api/search":
             q = (qs.get("q", [""])[0]).strip()
-            ru_param = qs.get("ru", [None])[0]
-            use_ru = (ru_param == "1") if ru_param is not None else ru_only_mode
-            try:
-                cnt = max(1, min(5, int(qs.get("count", ["3"])[0])))
-            except ValueError:
-                cnt = 3
-            res = fetch_tiktoks(q, cnt, use_ru=use_ru)
+            res = fetch_tiktoks(q, 3, use_ru=ru_only_mode)
             return self.send_json(res, 200 if res.get("ok") else 500)
 
         if parsed.path == "/api/meta":
@@ -544,8 +357,8 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 feed = load_feed()
             if not feed:
                 return self.send_json({
-                    "total": 0, "index": 0, "user": "@loading",
-                    "title": "Нажми Поиск для загрузки видео", "region": "GL", "likes": 0, "frames": 0
+                    "total": 0, "index": 0, "user": "@empty",
+                    "title": "Загрузите .mp4 в веб-панели", "region": "UP", "likes": 0, "frames": 0
                 })
             try:
                 idx = int(qs.get("idx", ["0"])[0]) % len(feed)
@@ -553,13 +366,9 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 idx = 0
             it = feed[idx]
             return self.send_json({
-                "total": len(feed),
-                "index": idx,
-                "user": it["user"],
-                "title": it["title"],
-                "region": it.get("region", "GL"),
-                "likes": it.get("likes", 0),
-                "frames": it.get("frames", 0),
+                "total": len(feed), "index": idx, "user": it["user"],
+                "title": it["title"], "region": it.get("region", "UP"),
+                "likes": it.get("likes", 0), "frames": it.get("frames", 0),
             })
 
         if parsed.path == "/api/stream":
@@ -574,13 +383,11 @@ class BridgeHandler(BaseHTTPRequestHandler):
             path = os.path.join(CACHE_DIR, feed[idx]["file"])
             if not os.path.exists(path):
                 self.send_response(404); self.end_headers(); return
-
             self.send_response(200)
             self.send_header("Content-Type", "application/octet-stream")
             self.send_header("Connection", "close")
             self.end_headers()
-
-            frame_interval = 1.0 / FPS
+            interval = 1.0 / FPS
             try:
                 with open(path, "rb") as f:
                     while True:
@@ -597,8 +404,8 @@ class BridgeHandler(BaseHTTPRequestHandler):
                         self.wfile.write(hdr + jpg)
                         self.wfile.flush()
                         dt = time.time() - t0
-                        if dt < frame_interval:
-                            time.sleep(frame_interval - dt)
+                        if dt < interval:
+                            time.sleep(interval - dt)
             except (BrokenPipeError, ConnectionResetError, OSError):
                 pass
             return
@@ -631,62 +438,58 @@ class BridgeHandler(BaseHTTPRequestHandler):
                     else:
                         new_feed.append(it)
                 save_feed(new_feed)
-            self.send_response(302)
-            self.send_header("Location", "/")
-            self.end_headers()
+            self.send_response(302); self.send_header("Location", "/"); self.end_headers()
             return
 
-        # Веб-панель управления
-        ip = get_lan_ip()
         with feed_lock:
             feed = load_feed()
 
         rows = ""
         for i, it in enumerate(feed):
             u = html.escape(str(it.get("user", "@user")))
-            rg = html.escape(str(it.get("region", "GL")))
+            rg = html.escape(str(it.get("region", "UP")))
             tt = html.escape(str(it.get("raw_title") or it.get("title") or ""))
             fn = urllib.parse.quote(str(it.get("file", "")))
             vid = urllib.parse.quote(str(it.get("id", "")))
             rows += (
                 f"<div class='row'><div><b>#{i+1} {u}</b> [{rg}]<br>"
                 f"<small>{tt} ({it.get('frames',0)} кадров)</small></div>"
-                f"<div><a class='btn' href='/dl?f={fn}'>.cydv</a> "
+                f"<div><a class='btn blue' href='/dl?f={fn}'>Скачать .cydv</a> "
                 f"<a class='del' href='/del?id={vid}'>X</a></div></div>"
             )
         if not rows:
-            rows = "<p style='color:#94a3b8'>Лента пуста — введите запрос ниже.</p>"
+            rows = "<p style='color:#94a3b8'>Лента пуста — загрузите любой .mp4 файл выше!</p>"
 
-        mode_lbl = "Сначала RU (Россия/кириллица)" if ru_only_mode else "Весь мир (ALL)"
-        cffi_lbl = "ON" if HAS_CFFI else "OFF"
         st_html = html.escape(busy_status)
-
         page = f"""<!DOCTYPE html><html><head><meta charset='utf-8'>
 <meta name='viewport' content='width=device-width,initial-scale=1'>
-<title>CYD TikTok Bridge</title><style>
+<title>CYD Video Uploader</title><style>
 body{{background:#0f172a;color:#f1f5f9;font-family:sans-serif;max-width:680px;margin:0 auto;padding:16px}}
 .card{{background:#1e293b;border-radius:12px;padding:14px;margin-bottom:12px}}
-input[type=text]{{width:100%;box-sizing:border-box;padding:9px;border-radius:6px;border:0;margin:6px 0}}
-button,.btn{{background:#ec4899;color:#fff;border:0;border-radius:6px;padding:8px 13px;cursor:pointer;text-decoration:none;font-size:13px}}
-.blue{{background:#3b82f6}}.del{{background:#ef4444;color:#fff;padding:6px 10px;border-radius:6px;text-decoration:none;font-size:12px}}
-.row{{display:flex;justify-content:space-between;align-items:center;padding:8px 0;border-bottom:1px solid #334155}}
-.ok{{color:#4ade80;font-weight:bold}}</style></head><body>
-<div class='card'><h2>CYD Real TikTok Bridge</h2>
-<p>Локальный адрес: <span class='ok'>http://{ip}:{PORT}</span></p>
-<p>Режим: <b>{mode_lbl}</b> | Chrome-TLS: <b>{cffi_lbl}</b> &nbsp;
-<a class='btn blue' href='/mode?ru=0'>Весь мир</a>
-<a class='btn' href='/mode?ru=1'>Сначала RU</a></p>
-<p>Статус: <b>{st_html}</b> | Клипов: <b>{len(feed)}/{MAX_FEED_ITEMS}</b></p></div>
+input[type=text],input[type=file]{{width:100%;box-sizing:border-box;padding:9px;border-radius:6px;border:0;margin:6px 0;background:#334155;color:#fff}}
+button,.btn{{background:#22c55e;color:#052e16;font-weight:bold;border:0;border-radius:6px;padding:9px 14px;cursor:pointer;text-decoration:none;font-size:13px}}
+.pink{{background:#ec4899;color:#fff}}.blue{{background:#3b82f6;color:#fff}}
+.del{{background:#ef4444;color:#fff;padding:7px 10px;border-radius:6px;text-decoration:none;font-size:12px}}
+.row{{display:flex;justify-content:space-between;align-items:center;padding:8px 0;border-bottom:1px solid #334155;gap:8px}}
+</style></head><body>
+<div class='card'><h2>CYD TikTok — Загрузка клипов</h2>
+<p>Статус: <b>{st_html}</b> | В ленте: <b>{len(feed)}/{MAX_FEED_ITEMS}</b></p>
+<p><small>После конвертации можно смотреть сразу по Wi-Fi или нажать <b>«Скачать .cydv»</b> и закинуть на 4GB SD в <code>/tiktok/</code>.</small></p></div>
 
-<div class='card'><h3>Поиск видео (TikWM → авторезерв YT-Shorts)</h3>
+<div class='card'><h3>1. Загрузить свой клип (100% без ошибок!)</h3>
+<form method='POST' action='/upload_video' enctype='multipart/form-data'>
+<input type='file' name='video' accept='video/*,.mp4,.mov,.webm,.mkv,.cydv' required>
+<input type='text' name='title' placeholder='Подпись (необязательно)'>
+<input type='text' name='author' placeholder='Ник автора (необязательно)'>
+<button type='submit'>Загрузить и конвертировать для CYD</button></form></div>
+
+<div class='card'><h3>2. Запасной вариант: ссылка или поиск</h3>
+<form method='POST' action='/add_url' style='margin-bottom:10px'>
+<input type='text' name='url' placeholder='Ссылка TikTok / Shorts / другое'>
+<button type='submit' class='blue'>Скачать по ссылке (yt-dlp)</button></form>
 <form method='POST' action='/fetch'>
-<input type='text' name='kw' placeholder='esp32, cyd, cats, memes, приколы'>
-<button type='submit'>Найти и загрузить 4 видео</button></form></div>
-
-<div class='card'><h3>Добавить по ссылке (yt-dlp)</h3>
-<form method='POST' action='/add_url'>
-<input type='text' name='url' placeholder='https://www.tiktok.com/@.../video/...'>
-<button type='submit' class='blue'>Скачать и добавить</button></form></div>
+<input type='text' name='kw' placeholder='Поисковый запрос (например: esp32, cats)'>
+<button type='submit' class='pink'>Попробовать автопоиск TikWM</button></form></div>
 
 <div class='card'><h3>Лента ({len(feed)} клипов)</h3>{rows}</div>
 </body></html>"""
@@ -698,23 +501,37 @@ button,.btn{{background:#ec4899;color:#fff;border:0;border-radius:6px;padding:8p
         self.wfile.write(raw)
 
     def do_POST(self):
+        global busy_status
         ln = int(self.headers.get("Content-Length", "0"))
-        body = self.rfile.read(ln).decode("utf-8", "ignore")
-        form = urllib.parse.parse_qs(body)
+        if ln > MAX_UPLOAD_BYTES:
+            busy_status = "Файл слишком большой (макс. 40 MB)"
+            self.send_response(413); self.end_headers(); return
+        body = self.rfile.read(ln)
+
+        if self.path == "/upload_video":
+            fn, data, title_val, author_val = parse_multipart(self.headers.get("Content-Type", ""), body)
+            if fn and data:
+                ext = os.path.splitext(fn)[1].lower() or ".mp4"
+                tmp_path = os.path.join(CACHE_DIR, f"raw_{int(time.time()*1000)}{ext}")
+                with open(tmp_path, "wb") as f:
+                    f.write(data)
+                busy_status = f"Получен {fn}, запускаю ffmpeg..."
+                threading.Thread(target=process_uploaded_video, args=(tmp_path, fn, title_val, author_val), daemon=True).start()
+            else:
+                busy_status = "Не удалось прочитать файл"
+            self.send_response(302); self.send_header("Location", "/"); self.end_headers()
+            return
+
+        form = urllib.parse.parse_qs(body.decode("utf-8", "ignore"))
         if self.path == "/fetch":
             kw = (form.get("kw", [""])[0]).strip()
-            threading.Thread(target=fetch_tiktoks, args=(kw, 4, ru_only_mode), daemon=True).start()
+            threading.Thread(target=fetch_tiktoks, args=(kw, 3, ru_only_mode), daemon=True).start()
         elif self.path == "/add_url":
             u = (form.get("url", [""])[0]).strip()
             if u:
                 threading.Thread(target=add_from_url, args=(u,), daemon=True).start()
-        self.send_response(302)
-        self.send_header("Location", "/")
-        self.end_headers()
+        self.send_response(302); self.send_header("Location", "/"); self.end_headers()
 
 if __name__ == "__main__":
-    scan_local_videos()
-    if not load_feed():
-        threading.Thread(target=fetch_tiktoks, args=("trending", 4, False), daemon=True).start()
-    print(f"CYD TikTok Bridge listening on 0.0.0.0:{PORT} | curl_cffi={HAS_CFFI}")
+    print(f"CYD Video Uploader listening on 0.0.0.0:{PORT} | curl_cffi={HAS_CFFI}")
     ThreadingHTTPServer(("0.0.0.0", PORT), BridgeHandler).serve_forever()
